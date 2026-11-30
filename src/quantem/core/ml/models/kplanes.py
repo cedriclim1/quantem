@@ -174,6 +174,20 @@ def interpolate_ms_features(
     return torch.cat(per_scale, dim=-1)
 
 
+def _resolve_density_activation(act: Callable | str) -> Callable:
+    """Resolve string aliases for KPlanes density activation while passing Callables through."""
+    if callable(act):
+        return act
+    name = str(act).lower()
+    if name in ("softplus", "softplus_shift1"):
+        return lambda x: F.softplus(x - 1)
+    if name in ("identity", "relu", "none"):
+        return lambda x: x
+    if name == "softplus5":
+        return lambda x: F.softplus(x - 0.5, beta=5.0)
+    raise ValueError(f"Unknown density_activation {act!r}; expected callable or 'softplus'/'identity'/'softplus5'")
+
+
 class KPlanes(PPLR, TensorDecompositionModel):
     """
     K-Planes model adapted from Fridovich-Keil et al., https://arxiv.org/abs/2301.10241
@@ -207,7 +221,7 @@ class KPlanes(PPLR, TensorDecompositionModel):
         self.resolution = resolution
         self.multiscale_res_multipliers = multiscale_res_multipliers or [1]
         self.concat_features = concat_features
-        self.density_activation = density_activation
+        self.density_activation = _resolve_density_activation(density_activation)
 
         # All three planes share one (3, C, res[1], res[0]) tensor, which ignores
         # res[2]: an anisotropic resolution would silently give the XZ/YZ planes the

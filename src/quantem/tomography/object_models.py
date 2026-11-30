@@ -139,6 +139,7 @@ class ObjConstraintParams:
         s3im_repeat_time: int = 10
         s3im_kernel: int = 4
         s3im_value_range: float = 1.0
+        s3im_end_weight: float | None = None
         distortion: float = 0.0
         distortion_norm: str = "target"
         distortion_eps_rel: float = 0.05
@@ -205,6 +206,7 @@ class ObjConstraintParams:
         s3im_repeat_time: int = 10
         s3im_kernel: int = 4
         s3im_value_range: float = 1.0
+        s3im_end_weight: float | None = None
         l21_plane: float = 0.0
         distortion: float = 0.0
         distortion_norm: str = "target"
@@ -796,7 +798,12 @@ class ObjectINR(ObjectConstraints, DDPMixin):
             ).to(ctx.pred.device)
             object.__setattr__(self, "_s3im", s3im)
 
-        return self.constraints.s3im_weight * s3im(ctx.pred, ctx.target)
+        w = float(self.constraints.s3im_weight)
+        w_end = getattr(self.constraints, "s3im_end_weight", None)
+        if w_end is not None:
+            prog = float(getattr(_unwrap(self.model), "_progress", 0.0))
+            w = float(w_end) + 0.5 * (w - float(w_end)) * float(1.0 + np.cos(np.pi * prog))
+        return w * s3im(ctx.pred, ctx.target)
 
     # --- Optimization Parameters ---
     @property
