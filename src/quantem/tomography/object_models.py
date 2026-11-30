@@ -1157,6 +1157,8 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
         model_unwrapped = _unwrap(self.model)
         mp = is_model_parallel(model_unwrapped)
+        has_so3 = hasattr(model_unwrapped, "so3")
+        r_init = model_unwrapped.so3.as_matrix().detach().clone() if has_so3 else None
         gen = torch.Generator(device=self.device)
         # Model-parallel shards must draw identical batches; DDP replicas draw distinct shards.
         gen.manual_seed(int(seed) if mp else int(seed) + 1009 * int(self.global_rank))
@@ -1209,7 +1211,7 @@ class ObjectINR(ObjectConstraints, DDPMixin):
         b = ref_vol.reshape(-1) - ref_vol.mean()
         pearson = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
         wall_s = _time.perf_counter() - t0
-        return {
+        stats = {
             "pretrain_wall_s": round(wall_s, 3),
             "pretrain_steps": int(num_steps),
             "pretrain_batch_size_per_rank": int(batch_size),
@@ -1218,6 +1220,13 @@ class ObjectINR(ObjectConstraints, DDPMixin):
             "pretrain_rel_l2": round(rel_l2, 6),
             "pretrain_pearson_r": round(pearson, 6),
         }
+        if has_so3 and r_init is not None:
+            r_now = model_unwrapped.so3.as_matrix().detach()
+            rel_trace = torch.einsum("tij,tij->t", r_init, r_now)
+            angle_deg = torch.rad2deg(torch.acos(((rel_trace - 1.0) / 2.0).clamp(-1.0, 1.0)))
+            stats["pretrain_so3_mean_deg"] = round(float(angle_deg.mean().item()), 3)
+            stats["pretrain_so3_max_deg"] = round(float(angle_deg.max().item()), 3)
+        return stats
 
     def to(self, device: str | torch.device):  # pyright: ignore[reportIncompatibleMethodOverride] -> better to do this device change
         if isinstance(device, str):
