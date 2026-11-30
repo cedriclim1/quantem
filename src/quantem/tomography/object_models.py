@@ -130,6 +130,7 @@ class ObjConstraintParams:
 
         positivity: bool = True
         shrinkage: float = 0.0
+        cylindrical_mask: bool = False
         tv_vol: float = 0.0
         sparsity: float = 0.0
         # S3IM (stochastic structural similarity) multiplex loss. s3im_weight is
@@ -144,7 +145,7 @@ class ObjConstraintParams:
         _name: str = "obj_inr"
 
         soft_constraint_keys = ["tv_vol", "sparsity", "s3im_weight", "distortion"]
-        hard_constraint_keys = ["positivity", "shrinkage"]
+        hard_constraint_keys = ["positivity", "shrinkage", "cylindrical_mask"]
 
         def __post_init__(self):
             validate_distortion_params(self.distortion_norm, self.distortion_eps_rel)
@@ -187,8 +188,11 @@ class ObjConstraintParams:
 
         positivity: bool = True
         shrinkage: float = 0.0
+        cylindrical_mask: bool = False
         tv_vol: float = 0.0
         tv_plane: float = 0.0
+        tv_plane_norm: str = "l2"
+        tv_plane_eps: float = 1e-8
         sparsity: float = 0.0
         # Wedge-aware anisotropic volume TV: per-axis (z,y,x) weight multipliers applied to
         # the volume-TV gradient norm. None => isotropic (original behaviour). Penalizing the
@@ -215,10 +219,16 @@ class ObjConstraintParams:
             "l21_plane",
             "distortion",
         ]
-        hard_constraint_keys = ["positivity", "shrinkage"]
+        hard_constraint_keys = ["positivity", "shrinkage", "cylindrical_mask"]
 
         def __post_init__(self):
             validate_distortion_params(self.distortion_norm, self.distortion_eps_rel)
+            if self.tv_plane_norm not in ("l2", "l1"):
+                raise ValueError(
+                    f"tv_plane_norm must be 'l2' or 'l1', got {self.tv_plane_norm!r}"
+                )
+            if self.tv_plane_eps <= 0:
+                raise ValueError(f"tv_plane_eps must be > 0, got {self.tv_plane_eps!r}")
 
     @classmethod
     def parse_dict(
@@ -837,6 +847,25 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
     # --- Forward Method ---
 
+    def _support_mask(self, coords: torch.Tensor) -> torch.Tensor:
+        """Spatial support mask on normalized [-1, 1]^3 coordinates.
+
+        Always enforces the [-1, 1]^3 cube; when ``constraints.cylindrical_mask`` is True,
+        additionally enforces the inscribed cylinder around the tilt axis (coords[:, 0]),
+        i.e., ``coords[:, 1]**2 + coords[:, 2]**2 <= 1.0``.
+        """
+        valid = (
+            (coords[:, 0] >= -1)
+            & (coords[:, 0] <= 1)
+            & (coords[:, 1] >= -1)
+            & (coords[:, 1] <= 1)
+            & (coords[:, 2] >= -1)
+            & (coords[:, 2] <= 1)
+        )
+        if getattr(self.constraints, "cylindrical_mask", False):
+            valid = valid & ((coords[:, 1].pow(2) + coords[:, 2].pow(2)) <= 1.0)
+        return valid.float()
+
     def forward(self, coords: Optional[torch.Tensor] = None) -> torch.Tensor:
         """forward pass for the INR model"""
         assert coords is not None, "ObjectINR.forward requires coords"
@@ -848,14 +877,7 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
         if all_densities.dim() > 1:
             all_densities = all_densities.squeeze(-1)
-        valid_mask = (
-            (coords[:, 0] >= -1)
-            & (coords[:, 0] <= 1)
-            & (coords[:, 1] >= -1)
-            & (coords[:, 1] <= 1)
-            & (coords[:, 2] >= -1)
-            & (coords[:, 2] <= 1)
-        ).float()
+        valid_mask = self._support_mask(coords)
 
         if all_densities.dim() > 1:
             valid_mask = valid_mask.unsqueeze(-1)
@@ -884,14 +906,7 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
         if main.dim() > 1:
             main = main.squeeze(-1)
-        valid_mask = (
-            (coords[:, 0] >= -1)
-            & (coords[:, 0] <= 1)
-            & (coords[:, 1] >= -1)
-            & (coords[:, 1] <= 1)
-            & (coords[:, 2] >= -1)
-            & (coords[:, 2] <= 1)
-        ).float()
+        valid_mask = self._support_mask(coords)
         if main.dim() > 1:
             valid_mask = valid_mask.unsqueeze(-1)
         main = main * valid_mask
@@ -1035,6 +1050,11 @@ class ObjectINR(ObjectConstraints, DDPMixin):
 
                 if isinstance(batch_outputs, tuple):
                     batch_outputs = batch_outputs[0]
+                if getattr(self.constraints, "cylindrical_mask", False):
+                    sup = self._support_mask(batch_coords).to(batch_outputs.dtype)
+                    if batch_outputs.dim() > 1:
+                        sup = sup.unsqueeze(-1)
+                    batch_outputs = batch_outputs * sup
                 batch_outputs = self.apply_hard_constraints(batch_outputs)
 
                 # Ensure shape is (B, C)
@@ -1086,6 +1106,118 @@ class ObjectINR(ObjectConstraints, DDPMixin):
                 return pred_full.detach().cpu()
 
             self._obj = pred_full.detach().cpu()
+
+    def pretrain_from_volume(
+        self,
+        volume_xzy: np.ndarray | torch.Tensor,
+        *,
+        scale: float = 1.0,
+        num_steps: int = 600,
+        batch_size: int = 65536,
+        optimizer_params: dict | None = None,
+        loss_fn: str = "l2",
+        use_bfloat16: bool = False,
+        seed: int = 0,
+        max_grad_norm: float = 1.0,
+    ) -> dict[str, float]:
+        """Fast GPU-resident DDP pretraining of an INR / KPlanesTILTED model to a 3D volume.
+
+        ``volume_xzy`` must be in ``obj_view`` / FastTomo ``(X, Z, Y)`` axis order (shape
+        ``(N, N, N)``). It is transposed ``(0, 2, 1)`` to match quantem's ``(x, y, z)``
+        coordinate grid and multiplied by ``scale`` (typically ``(N / 2) / stack_q95`` so
+        ray integration matches ``TomographyINRDataset.tilt_stack`` on step 0).
+        """
+        import time as _time
+
+        t0 = _time.perf_counter()
+        vol = np.asarray(volume_xzy, dtype=np.float32)
+        if vol.ndim == 4 and vol.shape[0] == 1:
+            vol = vol[0]
+        if vol.ndim != 3 or len(set(vol.shape)) != 1:
+            raise ValueError(f"pretrain_from_volume expects cubic 3D volume, got {vol.shape}")
+        N = int(vol.shape[0])
+        if tuple(self._shape) != (N, N, N):
+            raise ValueError(f"volume shape {vol.shape} does not match object shape {self._shape}")
+
+        # obj_view is transpose(0, 1, 3, 2) of (C, x, y, z); invert to (x, y, z).
+        target_xyz = torch.from_numpy(np.ascontiguousarray(vol.transpose(0, 2, 1))).to(
+            device=self.device, dtype=torch.float32
+        )
+        target_flat = target_xyz.reshape(-1) * float(scale)
+        coords_1d = torch.linspace(-1.0, 1.0, N, device=self.device, dtype=torch.float32)
+        total_voxels = N * N * N
+
+        if optimizer_params is None:
+            raise ValueError("pretrain_from_volume requires optimizer_params")
+        self.set_optimizer(optimizer_params)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=max(1, int(num_steps)), eta_min=0.0
+        )
+        criterion = get_loss_module(loss_fn, self.dtype)
+
+        model_unwrapped = _unwrap(self.model)
+        mp = is_model_parallel(model_unwrapped)
+        gen = torch.Generator(device=self.device)
+        # Model-parallel shards must draw identical batches; DDP replicas draw distinct shards.
+        gen.manual_seed(int(seed) if mp else int(seed) + 1009 * int(self.global_rank))
+
+        self.model.train()
+        last_loss = 0.0
+        for _ in range(int(num_steps)):
+            idx = torch.randint(0, total_voxels, (int(batch_size),), generator=gen, device=self.device)
+            ix = idx // (N * N)
+            iy = (idx // N) % N
+            iz = idx % N
+            coords = torch.stack([coords_1d[ix], coords_1d[iy], coords_1d[iz]], dim=-1)
+            tgt = target_flat[idx]
+
+            self.optimizer.zero_grad(set_to_none=True)
+            with _tomography_autocast(self.device, use_bfloat16):
+                pred = self._model_call(coords)
+                if isinstance(pred, tuple):
+                    pred = pred[0]
+            pred = _to_fp32(pred)
+            if pred.dim() > 1:
+                pred = pred.squeeze(-1)
+            loss = criterion(pred, tgt)
+            loss.backward()
+            if mp:
+                model_unwrapped.sync_replicated_grads()
+                model_unwrapped.clip_grad_norm_(max_grad_norm)
+            else:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=max_grad_norm)
+            self.optimizer.step()
+            scheduler.step()
+            last_loss = float(loss.detach().item())
+
+        if self.world_size > 1 and dist.is_available() and dist.is_initialized():
+            loss_t = torch.tensor(last_loss, device=self.device, dtype=torch.float32)
+            dist.all_reduce(loss_t, op=dist.ReduceOp.AVG)
+            last_loss = float(loss_t.item())
+
+        # Clear temporary pretrain optimizer so Tomography.reconstruct creates fresh state.
+        self.remove_optimizer()
+
+        # Evaluate fit quality on the full volume (collective across ranks).
+        fit_vol = self.obj_view
+        if fit_vol.ndim == 4 and fit_vol.shape[0] == 1:
+            fit_vol = fit_vol[0]
+        ref_vol = vol * float(scale)
+        diff = fit_vol - ref_vol
+        rel_l2 = float(np.linalg.norm(diff) / (np.linalg.norm(ref_vol) + 1e-12))
+        a = fit_vol.reshape(-1) - fit_vol.mean()
+        b = ref_vol.reshape(-1) - ref_vol.mean()
+        pearson = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+        wall_s = _time.perf_counter() - t0
+        return {
+            "pretrain_wall_s": round(wall_s, 3),
+            "pretrain_steps": int(num_steps),
+            "pretrain_batch_size_per_rank": int(batch_size),
+            "pretrain_scale": float(scale),
+            "pretrain_final_loss": float(last_loss),
+            "pretrain_rel_l2": round(rel_l2, 6),
+            "pretrain_pearson_r": round(pearson, 6),
+        }
 
     def to(self, device: str | torch.device):  # pyright: ignore[reportIncompatibleMethodOverride] -> better to do this device change
         if isinstance(device, str):
@@ -1279,26 +1411,36 @@ class ObjectTensorDecomp(ObjectINR):
         return tv_loss
 
     def _get_plane_tv_loss(self) -> torch.Tensor:
-        """Squared-difference TV of the factor grids, times ``constraints.tv_plane``.
+        """Plane/line TV of the factor grids, times ``constraints.tv_plane``.
 
-        Plane grids ``(G, C, H, W)``: each group scores ``mean(dH**2) + mean(dW**2)``.
-        Line grids ``(G, C, L)`` (CPTilted): each group scores ``mean(dL**2)``, the 1-D
-        analogue. TILTED models sum the 3 groups of each rotation and average over the
-        ``T`` rotations; KPlanes sums its 3 planes. Levels are summed.
+        ``constraints.tv_plane_norm`` selects:
+        - ``"l2"`` (default): squared-difference TV ``mean(dH**2) + mean(dW**2)``.
+        - ``"l1"``: isotropic Charbonnier L1-TV ``mean(sqrt(dH**2 + dW**2 + eps))``
+          with zero-padded (Neumann) boundary differences.
         """
         model = _unwrap(self.model)
+        norm = getattr(self.constraints, "tv_plane_norm", "l2")
+        eps = float(getattr(self.constraints, "tv_plane_eps", 1e-8))
         if is_model_parallel(model):
-            return self.constraints.tv_plane * model.plane_tv()
+            return self.constraints.tv_plane * model.plane_tv(norm=norm, eps=eps)
         is_tilted = model.tilted
         per_level = []
 
         for p in model.grids:
             if p.dim() == 3:
-                per_group = (p[:, :, 1:] - p[:, :, :-1]).pow(2).mean(dim=(1, 2))
+                if norm == "l2":
+                    per_group = (p[:, :, 1:] - p[:, :, :-1]).pow(2).mean(dim=(1, 2))
+                else:
+                    per_group = torch.sqrt((p[:, :, 1:] - p[:, :, :-1]).pow(2) + eps).mean(dim=(1, 2))
             elif p.dim() == 4:
-                dh = (p[:, :, 1:, :] - p[:, :, :-1, :]).pow(2).mean(dim=(1, 2, 3))
-                dw = (p[:, :, :, 1:] - p[:, :, :, :-1]).pow(2).mean(dim=(1, 2, 3))
-                per_group = dh + dw
+                if norm == "l2":
+                    dh = (p[:, :, 1:, :] - p[:, :, :-1, :]).pow(2).mean(dim=(1, 2, 3))
+                    dw = (p[:, :, :, 1:] - p[:, :, :, :-1]).pow(2).mean(dim=(1, 2, 3))
+                    per_group = dh + dw
+                else:
+                    dh = torch.nn.functional.pad(p[:, :, 1:, :] - p[:, :, :-1, :], (0, 0, 0, 1))
+                    dw = torch.nn.functional.pad(p[:, :, :, 1:] - p[:, :, :, :-1], (0, 1, 0, 0))
+                    per_group = torch.sqrt(dh * dh + dw * dw + eps).mean(dim=(1, 2, 3))
             else:
                 raise NotImplementedError(
                     f"tv_plane needs plane or line grids, got shape {tuple(p.shape)}."

@@ -911,14 +911,22 @@ class KPlanesTILTEDShard(nn.Module):
         full = full.index_add(0, torch.arange(3 * self.t0, 3 * (self.t0 + self.T_local), device=local.device), local)
         return sum_across_ranks(full)
 
-    def plane_tv(self) -> torch.Tensor:
+    def plane_tv(self, norm: str = "l2", eps: float = 1e-8) -> torch.Tensor:
         """The unsliced model's plane TV (``ObjectTensorDecomp._get_plane_tv_loss`` without the weight)."""
+        if norm not in ("l2", "l1"):
+            raise ValueError(f"plane_tv norm must be 'l2' or 'l1', got {norm!r}")
         per_level = []
         for p in self.grids:
             H, W = p.shape[-2:]
-            dh = self._full_groups((p[:, :, 1:, :] - p[:, :, :-1, :]).pow(2).sum(dim=(1, 2, 3)))
-            dw = self._full_groups((p[:, :, :, 1:] - p[:, :, :, :-1]).pow(2).sum(dim=(1, 2, 3)))
-            per_group = dh / (self.M_features * (H - 1) * W) + dw / (self.M_features * H * (W - 1))
+            if norm == "l2":
+                dh = self._full_groups((p[:, :, 1:, :] - p[:, :, :-1, :]).pow(2).sum(dim=(1, 2, 3)))
+                dw = self._full_groups((p[:, :, :, 1:] - p[:, :, :, :-1]).pow(2).sum(dim=(1, 2, 3)))
+                per_group = dh / (self.M_features * (H - 1) * W) + dw / (self.M_features * H * (W - 1))
+            else:
+                dh = torch.nn.functional.pad(p[:, :, 1:, :] - p[:, :, :-1, :], (0, 0, 0, 1))
+                dw = torch.nn.functional.pad(p[:, :, :, 1:] - p[:, :, :, :-1], (0, 1, 0, 0))
+                iso_sum = self._full_groups(torch.sqrt(dh * dh + dw * dw + eps).sum(dim=(1, 2, 3)))
+                per_group = iso_sum / (self.M_features * H * W)
             per_level.append(per_group.view(self.T, 3).sum(dim=1).mean())
         return torch.stack(per_level).sum()
 

@@ -376,6 +376,7 @@ class TomographyDatasetBase(AutoSerialize, OptimizerMixin, nn.Module):
             raise ValueError("tilt_stack is all zeros; cannot normalize.")
 
         # Tilt stack normalization
+        self.stack_norm_scale = float(max_val)
         tilt_stack = tilt_stack / max_val
 
         self.tilt_stack = tilt_stack
