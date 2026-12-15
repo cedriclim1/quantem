@@ -871,6 +871,7 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         learn_z3: bool = False,
         learn_tilt_angle: bool = False,
         pose_init: str | None = None,
+        footprint: str = "point",
     ):
         super().__init__(
             tilt_stack,
@@ -900,6 +901,16 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         # num_samples_per_ray as 2/(num_samples_per_ray - 1) so the existing samples_per_ray
         # knob stays meaningful (a centered ray reproduces the legacy sample count).
         self.ray_ds: float | None = ray_ds
+        # Lateral footprint of each ray sample in "box_fixed_ds" mode.
+        # "point" : the field is evaluated at the sample position.
+        # "tent"  : each sample is offset by a triangular draw of half-width one voxel on
+        #           the two object axes normal to the tilt axis, so the expected forward
+        #           model is the field convolved with the bilinear interpolation kernel of
+        #           a voxel projector, and voxel-centre samples of the field reproduce the
+        #           projections when a voxel projector interpolates them.
+        if footprint not in ("point", "tent"):
+            raise ValueError(f"footprint must be 'point' or 'tent', got {footprint!r}")
+        self.footprint: str = footprint
         # Per-batch ragged metadata stashed by get_coords for integrate_rays to consume.
         self._ray_meta: dict[str, torch.Tensor] | None = None
 
@@ -917,6 +928,7 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         learn_z3: bool = False,
         learn_tilt_angle: bool = False,
         pose_init: str | None = None,
+        footprint: str = "point",
     ):
         if ray_sampling == "box_fixed_ds":
             if ray_ds is None:
@@ -937,6 +949,7 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
             learn_z3=learn_z3,
             learn_tilt_angle=learn_tilt_angle,
             pose_init=pose_init,
+            footprint=footprint,
         )
 
     # --- Forward Pass w/ Params Method for OptimizerMixin ---
@@ -1308,7 +1321,16 @@ class TomographyINRDataset(TomographyDatasetConstraints, Dataset):
         }
 
         all_coords = coords_v[sample_mask_v]
+        if getattr(self, "footprint", "point") == "tent":
+            all_coords = self._tent_footprint_offsets(all_coords, N)
         return all_coords.to(self.device, dtype=torch.float32)
+
+    @staticmethod
+    def _tent_footprint_offsets(coords: torch.Tensor, N: int) -> torch.Tensor:
+        """Offset samples by a triangular draw (half-width one voxel) on the two axes normal to the tilt axis."""
+        u = torch.rand(coords.shape[0], 2, 2, device=coords.device, dtype=coords.dtype)
+        delta = (u[..., 0] - u[..., 1]) * (2.0 / (N - 1))
+        return torch.cat((coords[:, :1], coords[:, 1:] + delta), dim=1)
 
     def integrate_rays(
         self, rays: torch.Tensor, num_samples_per_ray: int, target_values_len: int
